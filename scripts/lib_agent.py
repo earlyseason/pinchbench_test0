@@ -404,19 +404,24 @@ def cleanup_agent_sessions(agent_id: str) -> None:
         logger.info("Removed %s old OpenClaw session transcripts for %s", removed, agent_id)
 
 
-def prepare_task_workspace(skill_dir: Path, run_id: str, task: Task, agent_id: str) -> Path:
+def prepare_task_workspace(
+    skill_dir: Path,
+    run_id: str,
+    task: Task,
+    workspace: Path,
+    copy_openclaw_skills: bool = False,
+) -> Path:
     """
     Prepare workspace for a task by copying fixtures.
-    Uses the agent's configured workspace to ensure files are in the right place.
+
+    Args:
+        skill_dir: Root directory of the skill (contains assets/).
+        run_id: Current benchmark run identifier.
+        task: The Task object with workspace_files specs.
+        workspace: Explicit workspace directory path.
+        copy_openclaw_skills: If True, copy OpenClaw skills into workspace.
     """
     import shutil
-
-    # Get agent's workspace from agent config
-    workspace = _get_agent_workspace(agent_id)
-    if workspace is None:
-        # Fallback to task-specific workspace if agent workspace not found
-        logger.warning("Could not find agent workspace, using fallback")
-        workspace = Path(f"/tmp/pinchbench/{run_id}/{task.task_id}")
 
     _BOOTSTRAP_FILES = ["SOUL.md", "BOOTSTRAP.md", "USER.md", "IDENTITY.md", "HEARTBEAT.md", "TOOLS.md"]
 
@@ -455,22 +460,20 @@ def prepare_task_workspace(skill_dir: Path, run_id: str, task: Task, agent_id: s
             logger.error("Workspace file not found: %s", source)
             raise
 
-    # Copy skills from main workspace to benchmark workspace
-    # This enables benchmark agents to use installed skills like nano-pdf
-    main_skills_dir = Path.home() / ".openclaw" / "workspace" / "skills"
-    if main_skills_dir.exists():
-        dest_skills_dir = workspace / "skills"
-        dest_skills_dir.mkdir(parents=True, exist_ok=True)
-        for skill_dir_src in main_skills_dir.iterdir():
-            if skill_dir_src.is_dir():
-                dest_skill_dir = dest_skills_dir / skill_dir_src.name
-                # Copy skill directory
-                import shutil
+    if copy_openclaw_skills:
+        main_skills_dir = Path.home() / ".openclaw" / "workspace" / "skills"
+        if main_skills_dir.exists():
+            dest_skills_dir = workspace / "skills"
+            dest_skills_dir.mkdir(parents=True, exist_ok=True)
+            for skill_dir_src in main_skills_dir.iterdir():
+                if skill_dir_src.is_dir():
+                    dest_skill_dir = dest_skills_dir / skill_dir_src.name
+                    import shutil
 
-                if dest_skill_dir.exists():
-                    shutil.rmtree(dest_skill_dir, onerror=_remove_readonly)
-                shutil.copytree(skill_dir_src, dest_skill_dir)
-                logger.info("Copied skill to benchmark workspace: %s", skill_dir_src.name)
+                    if dest_skill_dir.exists():
+                        shutil.rmtree(dest_skill_dir, onerror=_remove_readonly)
+                    shutil.copytree(skill_dir_src, dest_skill_dir)
+                    logger.info("Copied skill to benchmark workspace: %s", skill_dir_src.name)
 
     return workspace
 
@@ -803,7 +806,11 @@ def execute_openclaw_task(
     use_local = fws_env is not None
 
     start_time = time.time()
-    workspace = prepare_task_workspace(skill_dir, run_id, task, agent_id)
+    agent_workspace = _get_agent_workspace(agent_id)
+    if agent_workspace is None:
+        logger.warning("Could not find agent workspace, using fallback")
+        agent_workspace = Path(f"/tmp/pinchbench/{run_id}/{task.task_id}")
+    workspace = prepare_task_workspace(skill_dir, run_id, task, agent_workspace, copy_openclaw_skills=True)
     session_id = f"{task.task_id}_{int(time.time() * 1000)}"
     timeout_seconds = task.timeout_seconds * timeout_multiplier
     stdout = ""
@@ -1360,3 +1367,272 @@ def _judge_via_claude_cli(prompt: str, model: str, timeout_seconds: float) -> Di
     if result.returncode != 0:
         return {"status": "error", "text": "", "error": f"claude exit {result.returncode}: {result.stderr[:300]}"}
     return {"status": "success", "text": result.stdout}
+
+
+# ---------------------------------------------------------------------------
+# Multi-backend support: Hermes, CCB (Claude Code Best)
+# ---------------------------------------------------------------------------
+
+
+def _get_session_prompts(task: Task) -> List[str]:
+    """Extract prompt list from a task (handles single and multi-session)."""
+    sessions = task.frontmatter.get("sessions", [])
+    if not sessions:
+        return [task.prompt]
+    prompts = []
+    for entry in sessions:
+        if isinstance(entry, str):
+            prompts.append(entry)
+        elif isinstance(entry, dict):
+            prompts.append(entry.get("prompt") or entry.get("message", ""))
+    return prompts
+
+
+def _build_synthetic_transcript(prompts: List[str], stdout: str) -> List[Dict[str, Any]]:
+    """Build a transcript compatible with _summarize_transcript from stdout."""
+    transcript: List[Dict[str, Any]] = []
+    for prompt in prompts:
+        transcript.append({
+            "type": "message",
+            "message": {
+                "role": "user",
+                "content": [prompt],
+            },
+        })
+    if stdout.strip():
+        transcript.append({
+            "type": "message",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": stdout}],
+            },
+        })
+    return transcript
+
+
+def _determine_status(
+    timed_out: bool, exit_code: int, transcript: list, stderr: str, binary_name: str
+) -> str:
+    """Determine execution status from result signals."""
+    if timed_out:
+        return "timeout"
+    if f"{binary_name} command not found" in str(stderr):
+        return "error"
+    if exit_code not in (0, -1, 124):
+        return "error"
+    if not transcript:
+        return "error"
+    return "success"
+
+
+def execute_hermes_task(
+    *,
+    task: Task,
+    run_id: str,
+    timeout_multiplier: float,
+    skill_dir: Path,
+    output_dir: Optional[Path] = None,
+    verbose: bool = False,
+) -> Dict[str, Any]:
+    """Execute a task using the Hermes backend."""
+    logger.info("🤖 [hermes] starting task: %s", task.task_id)
+    logger.info("   Task: %s", task.name)
+
+    start_time = time.time()
+    workspace = Path(f"/tmp/pinchbench/{run_id}/{task.task_id}")
+    workspace = prepare_task_workspace(skill_dir, run_id, task, workspace)
+    timeout_seconds = task.timeout_seconds * timeout_multiplier
+
+    stdout = ""
+    stderr = ""
+    exit_code = -1
+    timed_out = False
+
+    prompts = _get_session_prompts(task)
+
+    for prompt in prompts:
+        elapsed = time.time() - start_time
+        remaining = timeout_seconds - elapsed
+        if remaining <= 0:
+            timed_out = True
+            break
+        try:
+            result = subprocess.run(
+                ["hermes", "--yolo", "chat", "-q", prompt],
+                capture_output=True,
+                text=True,
+                cwd=str(workspace),
+                timeout=remaining,
+                check=False,
+            )
+            stdout += result.stdout
+            stderr += result.stderr
+            exit_code = result.returncode
+            if result.returncode != 0:
+                break
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            stdout += _coerce_subprocess_output(exc.stdout)
+            stderr += _coerce_subprocess_output(exc.stderr)
+            break
+        except FileNotFoundError as exc:
+            stderr = f"hermes command not found: {exc}"
+            break
+
+    execution_time = time.time() - start_time
+    transcript = _build_synthetic_transcript(prompts, stdout)
+    status = _determine_status(timed_out, exit_code, transcript, stderr, "hermes")
+
+    if verbose:
+        logger.info("   [VERBOSE] Exit code: %s", exit_code)
+        logger.info("   [VERBOSE] Execution time: %.2fs", execution_time)
+        if stdout:
+            logger.info("   [VERBOSE] Stdout (first 1000 chars):\n%s", stdout[:1000])
+
+    return {
+        "agent_id": "hermes",
+        "task_id": task.task_id,
+        "status": status,
+        "transcript": transcript,
+        "usage": {},
+        "workspace": str(workspace),
+        "exit_code": exit_code,
+        "timed_out": timed_out,
+        "execution_time": execution_time,
+        "stdout": stdout,
+        "stderr": stderr,
+    }
+
+
+def execute_ccb_task(
+    *,
+    task: Task,
+    run_id: str,
+    timeout_multiplier: float,
+    skill_dir: Path,
+    output_dir: Optional[Path] = None,
+    verbose: bool = False,
+    ccb_bin: str = "ccb",
+    effort: str = "low",
+) -> Dict[str, Any]:
+    """Execute a task using the Claude Code Best (ccb) backend."""
+    logger.info("🤖 [%s] starting task: %s", ccb_bin, task.task_id)
+    logger.info("   Task: %s", task.name)
+    logger.info("   Effort: %s", effort)
+
+    start_time = time.time()
+    workspace = Path(f"/tmp/pinchbench/{run_id}/{task.task_id}")
+    workspace = prepare_task_workspace(skill_dir, run_id, task, workspace)
+    timeout_seconds = task.timeout_seconds * timeout_multiplier
+
+    stdout = ""
+    stderr = ""
+    exit_code = -1
+    timed_out = False
+
+    prompts = _get_session_prompts(task)
+
+    for prompt in prompts:
+        elapsed = time.time() - start_time
+        remaining = timeout_seconds - elapsed
+        if remaining <= 0:
+            timed_out = True
+            break
+        try:
+            result = subprocess.run(
+                [ccb_bin, "-p", "--dangerously-skip-permissions", "--effort", effort, prompt],
+                capture_output=True,
+                text=True,
+                cwd=str(workspace),
+                timeout=remaining,
+                check=False,
+            )
+            stdout += result.stdout
+            stderr += result.stderr
+            exit_code = result.returncode
+            if result.returncode not in (0, 124):
+                break
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            stdout += _coerce_subprocess_output(exc.stdout)
+            stderr += _coerce_subprocess_output(exc.stderr)
+            break
+        except FileNotFoundError as exc:
+            stderr = f"{ccb_bin} command not found: {exc}"
+            break
+
+    execution_time = time.time() - start_time
+    transcript = _build_synthetic_transcript(prompts, stdout)
+    status = _determine_status(timed_out, exit_code, transcript, stderr, ccb_bin)
+
+    if verbose:
+        logger.info("   [VERBOSE] Exit code: %s", exit_code)
+        logger.info("   [VERBOSE] Execution time: %.2fs", execution_time)
+        if stdout:
+            logger.info("   [VERBOSE] Stdout (first 1000 chars):\n%s", stdout[:1000])
+
+    return {
+        "agent_id": f"ccb-{effort}",
+        "task_id": task.task_id,
+        "status": status,
+        "transcript": transcript,
+        "usage": {},
+        "workspace": str(workspace),
+        "exit_code": exit_code,
+        "timed_out": timed_out,
+        "execution_time": execution_time,
+        "stdout": stdout,
+        "stderr": stderr,
+    }
+
+
+def execute_task(
+    *,
+    backend: str,
+    task: Task,
+    agent_id: str,
+    model_id: str,
+    run_id: str,
+    timeout_multiplier: float,
+    skill_dir: Path,
+    output_dir: Optional[Path] = None,
+    verbose: bool = False,
+    thinking_level: Optional[str] = None,
+    ccb_bin: str = "ccb",
+    ccb_effort: str = "low",
+) -> Dict[str, Any]:
+    """Dispatch task execution to the appropriate backend."""
+    if backend == "openclaw":
+        return execute_openclaw_task(
+            task=task,
+            agent_id=agent_id,
+            model_id=model_id,
+            run_id=run_id,
+            timeout_multiplier=timeout_multiplier,
+            skill_dir=skill_dir,
+            output_dir=output_dir,
+            verbose=verbose,
+            thinking_level=thinking_level,
+        )
+    elif backend == "hermes":
+        return execute_hermes_task(
+            task=task,
+            run_id=run_id,
+            timeout_multiplier=timeout_multiplier,
+            skill_dir=skill_dir,
+            output_dir=output_dir,
+            verbose=verbose,
+        )
+    elif backend == "ccb":
+        return execute_ccb_task(
+            task=task,
+            run_id=run_id,
+            timeout_multiplier=timeout_multiplier,
+            skill_dir=skill_dir,
+            output_dir=output_dir,
+            verbose=verbose,
+            ccb_bin=ccb_bin,
+            effort=ccb_effort,
+        )
+    else:
+        raise ValueError(f"Unknown agent backend: {backend}")

@@ -33,6 +33,7 @@ from lib_agent import (
     cleanup_agent_sessions,
     ensure_agent_exists,
     execute_openclaw_task,
+    execute_task,
     ModelValidationError,
     slugify_model,
     validate_openrouter_model,
@@ -309,6 +310,22 @@ def _parse_args() -> argparse.Namespace:
         type=float,
         default=-0.5,
         help="Slope (%%/run) below which regression is flagged (default: -0.5)",
+    )
+    parser.add_argument(
+        "--agent-backend",
+        choices=["openclaw", "hermes", "ccb"],
+        default="openclaw",
+        help="Agent backend for task execution (default: openclaw)",
+    )
+    parser.add_argument(
+        "--ccb-bin",
+        default="ccb",
+        help="Path to Claude Code Best binary (for --agent-backend=ccb)",
+    )
+    parser.add_argument(
+        "--ccb-effort",
+        default="low",
+        help="Effort level for CCB backend (for --agent-backend=ccb)",
     )
     args = parser.parse_args()
 
@@ -742,9 +759,14 @@ def main():
         sys.exit(1)
 
     args = _parse_args()
+    backend = args.agent_backend
+
     if not args.model and not args.register and not args.upload:
-        logger.error("Missing required argument: --model (unless using --register or --upload)")
-        sys.exit(2)
+        if backend == "openclaw":
+            logger.error("Missing required argument: --model (unless using --register or --upload)")
+            sys.exit(2)
+        else:
+            args.model = backend
 
     if args.register:
         try:
@@ -803,24 +825,32 @@ def main():
     # Use a shared workspace for the agent - we'll copy fixtures per task
     agent_workspace = Path(f"/tmp/pinchbench/{run_id}/agent_workspace")
 
-    # Validate model exists before wasting time on tasks
-    if args.base_url:
-        logger.info("Using custom endpoint: %s (skipping OpenRouter validation)", args.base_url)
-    else:
-        try:
-            validate_openrouter_model(args.model)
-        except ModelValidationError as exc:
-            logger.error("❌ %s", exc)
-            sys.exit(1)
+    if backend == "openclaw":
+        # Validate model exists before wasting time on tasks
+        if args.base_url:
+            logger.info("Using custom endpoint: %s (skipping OpenRouter validation)", args.base_url)
+        else:
+            try:
+                validate_openrouter_model(args.model)
+            except ModelValidationError as exc:
+                logger.error("❌ %s", exc)
+                sys.exit(1)
 
-    ensure_agent_exists(
-        agent_id,
-        args.model,
-        agent_workspace,
-        base_url=args.base_url,
-        api_key=args.api_key,
-    )
-    cleanup_agent_sessions(agent_id)
+        ensure_agent_exists(
+            agent_id,
+            args.model,
+            agent_workspace,
+            base_url=args.base_url,
+            api_key=args.api_key,
+        )
+        cleanup_agent_sessions(agent_id)
+    else:
+        # For hermes/ccb, verify the binary is available
+        binary = "hermes" if backend == "hermes" else args.ccb_bin
+        if not shutil.which(binary):
+            logger.error("❌ Backend binary not found: %s", binary)
+            sys.exit(1)
+        logger.info("✅ Backend binary found: %s -> %s", binary, shutil.which(binary))
 
     task_ids = _select_task_ids(runner.tasks, args.suite, runner.task_loader.category_map)
     
@@ -1018,7 +1048,8 @@ def main():
             logger.info("%s", "=" * 80)
             execution_error = None
             try:
-                result = execute_openclaw_task(
+                result = execute_task(
+                    backend=backend,
                     task=task,
                     agent_id=agent_id,
                     model_id=args.model,
@@ -1028,6 +1059,8 @@ def main():
                     output_dir=Path(args.output_dir) / f"{run_id}_transcripts",
                     verbose=args.verbose,
                     thinking_level=args.thinking,
+                    ccb_bin=args.ccb_bin,
+                    ccb_effort=args.ccb_effort,
                 )
             except Exception as exc:
                 execution_error = str(exc)
